@@ -75,11 +75,6 @@ static bool cb_environment(unsigned cmd, void *data) {
             }
             return false;
         }
-        case RETRO_ENVIRONMENT_GET_CAN_DUP: {
-            bool *can_dup = (bool *)data;
-            if (can_dup) *can_dup = true;
-            return true;
-        }
         case RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY:
         case RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY: {
             const char **dir = (const char **)data;
