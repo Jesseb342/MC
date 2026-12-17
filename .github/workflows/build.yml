@@ -39,7 +39,7 @@ jobs:
           ls -lh staging/game.nes
           file staging/game.nes
 
-      - name: Create minimal test iOS app bundle
+      - name: Build and package NES IPA
         run: |
           APP_DIR="Payload/${{ inputs.app_name }}.app"
           mkdir -p "$APP_DIR"
@@ -72,12 +72,22 @@ jobs:
           </plist>
           EOF
 
-          cat <<EOF > main.c
-          int main(void) { return 0; }
-          EOF
-
           SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
-          xcrun -sdk iphoneos clang -arch arm64 -isysroot "$SDK_PATH" -mios-version-min=15.0 main.c -o "$APP_DIR/app"
+          xcrun -sdk iphoneos clang \
+            -arch arm64 \
+            -isysroot "$SDK_PATH" \
+            -mios-version-min=15.0 \
+            -fobjc-arc \
+            -Iios-shell \
+            ios-shell/main.m \
+            cores/fceumm_libretro_ios.a \
+            -framework UIKit \
+            -framework Foundation \
+            -framework CoreGraphics \
+            -framework QuartzCore \
+            -framework GameController \
+            -o "$APP_DIR/app"
+
           zip -r "${{ inputs.app_name }}.ipa" Payload
 
       - name: Upload unsigned IPA artifact
