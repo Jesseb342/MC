@@ -1,53 +1,15 @@
-name: Build Test NES IPA
-
-on:
-  workflow_dispatch:
-    inputs:
-      app_name:
-        description: "App Name (Home Screen)"
-        required: true
-        default: "Super Mario Bros"
-      bundle_id:
-        description: "Bundle ID"
-        required: true
-        default: "com.example.smbnes"
-
-jobs:
-  build:
-    runs-on: macos-latest
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install gdown
-        run: pip3 install --upgrade --break-system-packages gdown
-
       - name: Download ROM from Google Drive secret
         env:
           ROM_URL: ${{ secrets.Rom }}
         run: |
           mkdir -p staging
-          gdown --fuzzy "$ROM_URL" -O staging/game.nes
+          FILE_ID=$(echo "$ROM_URL" | sed -n 's/.*\/d\/\([a-zA-Z0-9_-]*\).*/\1/p')
+          if [ -z "$FILE_ID" ]; then
+            FILE_ID=$(echo "$ROM_URL" | sed -n 's/.*[?&]id=\([a-zA-Z0-9_-]*\).*/\1/p')
+          fi
+          if [ -z "$FILE_ID" ]; then
+            FILE_ID="$ROM_URL"
+          fi
+          gdown "$FILE_ID" -O staging/game.nes
           ls -lh staging/game.nes
           file staging/game.nes
-
-      - name: Create minimal test iOS app bundle
-        run: |
-          APP_DIR="Payload/${{ inputs.app_name }}.app"
-          mkdir -p "$APP_DIR"
-          cp staging/game.nes "$APP_DIR/game.nes"
-
-          cat <<EOF > "$APP_DIR/Info.plist"
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-            <key>CFBundleExecutable</key>
-            <string>app</string>
-            <key>CFBundleIdentifier</key>
-            <string>${{ inputs.bundle_id }}</string>
-            <key>CFBundleName</key>
-            <string>${{ inputs.app_name }}</string>
-            <key>CFBundleDisplayName</key>
-            <string
