@@ -1,0 +1,40 @@
+name: Build FCEUmm iOS Core
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-core:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Clone libretro-fceumm
+        run: git clone --depth 1 https://github.com/libretro/libretro-fceumm.git fceumm-src
+
+      - name: Build fceumm static library for iOS arm64
+        run: |
+          SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
+          CC_IOS="$(xcrun --sdk iphoneos --find clang) -arch arm64 -isysroot $SDK_PATH -mios-version-min=15.0"
+          CXX_IOS="$(xcrun --sdk iphoneos --find clang++) -arch arm64 -isysroot $SDK_PATH -mios-version-min=15.0"
+
+          make -C fceumm-src -f Makefile.libretro \
+            platform=ios-arm64 \
+            STATIC_LINKING=1 \
+            CC="$CC_IOS" \
+            CXX="$CXX_IOS" \
+            -j$(sysctl -n hw.ncpu)
+
+          mkdir -p core-out
+          cp fceumm-src/libretro.h core-out/libretro.h
+          find fceumm-src -name "*.a" -exec cp {} core-out/ \;
+          ls -lh core-out/
+          file core-out/*.a
+
+      - name: Upload core artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: fceumm-ios-arm64
+          path: core-out/*
