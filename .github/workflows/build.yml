@@ -1,3 +1,28 @@
+name: Build Test NES IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      app_name:
+        description: "App Name (Home Screen)"
+        required: true
+        default: "Super Mario Bros"
+      bundle_id:
+        description: "Bundle ID"
+        required: true
+        default: "com.example.smbnes"
+
+jobs:
+  build:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install gdown
+        run: pip3 install --upgrade --break-system-packages gdown
+
       - name: Download ROM from Google Drive secret
         env:
           ROM_URL: ${{ secrets.Rom }}
@@ -13,3 +38,50 @@
           gdown "$FILE_ID" -O staging/game.nes
           ls -lh staging/game.nes
           file staging/game.nes
+
+      - name: Create minimal test iOS app bundle
+        run: |
+          APP_DIR="Payload/${{ inputs.app_name }}.app"
+          mkdir -p "$APP_DIR"
+          cp staging/game.nes "$APP_DIR/game.nes"
+
+          cat <<EOF > "$APP_DIR/Info.plist"
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleExecutable</key>
+            <string>app</string>
+            <key>CFBundleIdentifier</key>
+            <string>${{ inputs.bundle_id }}</string>
+            <key>CFBundleName</key>
+            <string>${{ inputs.app_name }}</string>
+            <key>CFBundleDisplayName</key>
+            <string>${{ inputs.app_name }}</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleShortVersionString</key>
+            <string>1.0</string>
+            <key>CFBundleVersion</key>
+            <string>1</string>
+            <key>MinimumOSVersion</key>
+            <string>15.0</string>
+            <key>UIDeviceFamily</key>
+            <array><integer>1</integer><integer>2</integer></array>
+          </dict>
+          </plist>
+          EOF
+
+          cat <<EOF > main.c
+          int main(void) { return 0; }
+          EOF
+
+          SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun -sdk iphoneos clang -arch arm64 -isysroot "$SDK_PATH" -mios-version-min=15.0 main.c -o "$APP_DIR/app"
+          zip -r "${{ inputs.app_name }}.ipa" Payload
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-nes-ipa
+          path: "*.ipa"
