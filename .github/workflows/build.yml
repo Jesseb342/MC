@@ -39,6 +39,29 @@ jobs:
           ls -lh staging/game.nes
           file staging/game.nes
 
+      - name: Build fceumm static library for iOS arm64
+        run: |
+          git clone --depth 1 https://github.com/libretro/libretro-fceumm.git fceumm-src
+          SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
+          CC_IOS="$(xcrun --sdk iphoneos --find clang) -arch arm64 -isysroot $SDK_PATH -mios-version-min=15.0"
+          CXX_IOS="$(xcrun --sdk iphoneos --find clang++) -arch arm64 -isysroot $SDK_PATH -mios-version-min=15.0"
+
+          make -C fceumm-src -f Makefile.libretro \
+            platform=ios \
+            STATIC_LINKING=1 \
+            CC="$CC_IOS" \
+            CXX="$CXX_IOS" \
+            -j$(sysctl -n hw.ncpu)
+
+          mkdir -p cores
+          BUILT_A=$(find fceumm-src -name "*.a" | head -n 1)
+          if [ -n "$BUILT_A" ]; then
+            cp "$BUILT_A" cores/fceumm_libretro_ios.a
+          else
+            find fceumm-src -name "*.o" -print0 | xargs -0 ar rcs cores/fceumm_libretro_ios.a
+          fi
+          file cores/fceumm_libretro_ios.a
+
       - name: Build and package NES IPA
         run: |
           APP_DIR="Payload/${{ inputs.app_name }}.app"
