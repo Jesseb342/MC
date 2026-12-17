@@ -1,0 +1,115 @@
+name: Build Test NES IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      app_name:
+        description: "App Name (Home Screen)"
+        required: true
+        default: "Super Mario Bros"
+      bundle_id:
+        description: "Bundle ID"
+        required: true
+        default: "com.example.smbnes"
+
+jobs:
+  build:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install gdown
+        run: pip3 install --upgrade gdown
+
+      - name: Download ROM from Google Drive secret
+        env:
+          ROM_URL: ${{ secrets.Rom }}
+        run: |
+          mkdir -p staging
+          gdown --fuzzy "$ROM_URL" -O staging/game.nes
+          ls -lh staging/game.nes
+          file staging/game.nes
+
+      - name: Create minimal test iOS app bundle
+        run: |
+          APP_DIR="Payload/${{ inputs.app_name }}.app"
+          mkdir -p "$APP_DIR"
+          cp staging/game.nes "$APP_DIR/game.nes"
+
+          cat <<EOF > "$APP_DIR/Info.plist"
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleExecutable</key>
+            <string>app</string>
+            <key>CFBundleIdentifier</key>
+            <string>${{ inputs.bundle_id }}</string>
+            <key>CFBundleName</key>
+            <string>${{ inputs.app_name }}</string>
+            <key>CFBundleDisplayName</key>
+            <string>${{ inputs.app_name }}</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleShortVersionString</key>
+            <string>1.0</string>
+            <key>CFBundleVersion</key>
+            <string>1</string>
+            <key>MinimumOSVersion</key>
+            <string>15.0</string>
+            <key>UIDeviceFamily</key>
+            <array><integer>1</integer><integer>2</integer></array>
+          </dict>
+          </plist>
+          EOF
+
+          cat <<EOF > main.c
+          int main(void) { return 0; }
+          EOF
+
+          SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun -sdk iphoneos clang -arch arm64 -isysroot "$SDK_PATH" -mios-version-min=15.0 main.c -o "$APP_DIR/app"
+          zip -r "${{ inputs.app_name }}.ipa" Payload
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-nes-ipa
+          path: "*.ipa"# This is a basic workflow to help you get started with Actions
+
+name: CI
+
+# Controls when the workflow will run
+on:
+  # Triggers the workflow on push or pull request events but only for the "main" branch
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+
+  # Allows you to run this workflow manually from the Actions tab
+  workflow_dispatch:
+
+# A workflow run is made up of one or more jobs that can run sequentially or in parallel
+jobs:
+  # This workflow contains a single job called "build"
+  build:
+    # The type of runner that the job will run on
+    runs-on: ubuntu-latest
+
+    # Steps represent a sequence of tasks that will be executed as part of the job
+    steps:
+      # Checks-out your repository under $GITHUB_WORKSPACE, so your job can access it
+      - uses: actions/checkout@v4
+
+      # Runs a single command using the runners shell
+      - name: Run a one-line script
+        run: echo Hello, world!
+
+      # Runs a set of commands using the runners shell
+      - name: Run a multi-line script
+        run: |
+          echo Add other actions to build,
+          echo test, and deploy your project.
