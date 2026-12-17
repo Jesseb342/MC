@@ -21,7 +21,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install gdown
-        run: pip3 install --upgrade gdown
+        run: pip3 install --upgrade --break-system-packages gdown
 
       - name: Download ROM from Google Drive secret
         env:
@@ -50,31 +50,4 @@ jobs:
             <key>CFBundleName</key>
             <string>${{ inputs.app_name }}</string>
             <key>CFBundleDisplayName</key>
-            <string>${{ inputs.app_name }}</string>
-            <key>CFBundlePackageType</key>
-            <string>APPL</string>
-            <key>CFBundleShortVersionString</key>
-            <string>1.0</string>
-            <key>CFBundleVersion</key>
-            <string>1</string>
-            <key>MinimumOSVersion</key>
-            <string>15.0</string>
-            <key>UIDeviceFamily</key>
-            <array><integer>1</integer><integer>2</integer></array>
-          </dict>
-          </plist>
-          EOF
-
-          cat <<EOF > main.c
-          int main(void) { return 0; }
-          EOF
-
-          SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
-          xcrun -sdk iphoneos clang -arch arm64 -isysroot "$SDK_PATH" -mios-version-min=15.0 main.c -o "$APP_DIR/app"
-          zip -r "${{ inputs.app_name }}.ipa" Payload
-
-      - name: Upload unsigned IPA artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: test-nes-ipa
-          path: "*.ipa"
+            <string
