@@ -1,0 +1,205 @@
+#import <UIKit/UIKit.h>
+#import <GameController/GameController.h>
+#import <QuartzCore/CADisplayLink.h>
+#include <stdlib.h>
+#include <string.h>
+#include "libretro.h"
+
+static uint32_t g_framebuf[256 * 240];
+static enum retro_pixel_format g_pixfmt = RETRO_PIXEL_FORMAT_XRGB8888;
+static uint32_t g_touch_mask = 0;
+
+static void cb_video_refresh(const void *data, unsigned width, unsigned height, size_t pitch) {
+    if (!data || width == 0 || height == 0) return;
+    const uint8_t *src = (const uint8_t *)data;
+    for (unsigned y = 0; y < height && y < 240; y++) {
+        const uint8_t *row = src + y * pitch;
+        for (unsigned x = 0; x < width && x < 256; x++) {
+            uint32_t px = 0xFF000000u;
+            if (g_pixfmt == RETRO_PIXEL_FORMAT_XRGB8888) {
+                uint32_t v = ((const uint32_t *)row)[x];
+                px = 0xFF000000u | (v & 0x00FFFFFFu);
+            } else if (g_pixfmt == RETRO_PIXEL_FORMAT_RGB565) {
+                uint16_t v = ((const uint16_t *)row)[x];
+                uint8_t r = (uint8_t)(((v >> 11) & 0x1F) * 255 / 31);
+                uint8_t g = (uint8_t)(((v >> 5) & 0x3F) * 255 / 63);
+                uint8_t b = (uint8_t)((v & 0x1F) * 255 / 31);
+                px = 0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
+            } else {
+                uint16_t v = ((const uint16_t *)row)[x];
+                uint8_t r = (uint8_t)(((v >> 10) & 0x1F) * 255 / 31);
+                uint8_t g = (uint8_t)(((v >> 5) & 0x1F) * 255 / 31);
+                uint8_t b = (uint8_t)((v & 0x1F) * 255 / 31);
+                px = 0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
+            }
+            g_framebuf[y * 256 + x] = px;
+        }
+    }
+}
+
+static void cb_audio_sample(int16_t left, int16_t right) { (void)left; (void)right; }
+static size_t cb_audio_sample_batch(const int16_t *data, size_t frames) { (void)data; return frames; }
+static void cb_input_poll(void) {}
+
+static int16_t cb_input_state(unsigned port, unsigned device, unsigned index, unsigned id) {
+    (void)index;
+    if (port != 0 || device != RETRO_DEVICE_JOYPAD) return 0;
+
+    int16_t pressed = (g_touch_mask & (1u << id)) ? 1 : 0;
+
+    GCController *ctl = GCController.controllers.firstObject;
+    GCExtendedGamepad *gp = ctl.extendedGamepad;
+    if (gp) {
+        if (id == RETRO_DEVICE_ID_JOYPAD_UP && (gp.dpad.up.isPressed || gp.leftThumbstick.up.isPressed)) pressed = 1;
+        if (id == RETRO_DEVICE_ID_JOYPAD_DOWN && (gp.dpad.down.isPressed || gp.leftThumbstick.down.isPressed)) pressed = 1;
+        if (id == RETRO_DEVICE_ID_JOYPAD_LEFT && (gp.dpad.left.isPressed || gp.leftThumbstick.left.isPressed)) pressed = 1;
+        if (id == RETRO_DEVICE_ID_JOYPAD_RIGHT && (gp.dpad.right.isPressed || gp.leftThumbstick.right.isPressed)) pressed = 1;
+        if (id == RETRO_DEVICE_ID_JOYPAD_B && (gp.buttonA.isPressed || gp.buttonX.isPressed)) pressed = 1;
+        if (id == RETRO_DEVICE_ID_JOYPAD_A && (gp.buttonB.isPressed || gp.buttonY.isPressed)) pressed = 1;
+        if (id == RETRO_DEVICE_ID_JOYPAD_SELECT && gp.buttonOptions.isPressed) pressed = 1;
+        if (id == RETRO_DEVICE_ID_JOYPAD_START && gp.buttonMenu.isPressed) pressed = 1;
+    }
+    return pressed;
+}
+
+static bool cb_environment(unsigned cmd, void *data) {
+    switch (cmd) {
+        case RETRO_ENVIRONMENT_SET_PIXEL_FORMAT: {
+            const enum retro_pixel_format *fmt = (const enum retro_pixel_format *)data;
+            if (!fmt) return false;
+            if (*fmt == RETRO_PIXEL_FORMAT_XRGB8888 ||
+                *fmt == RETRO_PIXEL_FORMAT_RGB565 ||
+                *fmt == RETRO_PIXEL_FORMAT_0RGB1555) {
+                g_pixfmt = *fmt;
+                return true;
+            }
+            return false;
+        }
+        case RETRO_ENVIRONMENT_GET_CAN_DUP: {
+            bool *can_dup = (bool *)data;
+            if (can_dup) *can_dup = true;
+            return true;
+        }
+        case RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY:
+        case RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY: {
+            const char **dir = (const char **)data;
+            if (dir) *dir = NSTemporaryDirectory().UTF8String;
+            return true;
+        }
+        default:
+            return false;
+    }
+}
+
+@interface EmulatorVC : UIViewController
+@property (nonatomic, strong) UIImageView *screenView;
+@property (nonatomic, strong) CADisplayLink *displayLink;
+@end
+
+@implementation EmulatorVC
+
+- (UIButton *)makeBtn:(NSString *)title frame:(CGRect)rect retroId:(unsigned)retroId {
+    UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
+    btn.frame = rect;
+    [btn setTitle:title forState:UIControlStateNormal];
+    [btn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    btn.backgroundColor = [[UIColor darkGrayColor] colorWithAlphaComponent:0.75];
+    btn.layer.cornerRadius = 8.0;
+    btn.tag = (NSInteger)retroId;
+    [btn addTarget:self action:@selector(btnDown:) forControlEvents:UIControlEventTouchDown];
+    [btn addTarget:self action:@selector(btnUp:) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
+    [self.view addSubview:btn];
+    return btn;
+}
+
+- (void)btnDown:(UIButton *)sender { g_touch_mask |= (1u << (unsigned)sender.tag); }
+- (void)btnUp:(UIButton *)sender { g_touch_mask &= ~(1u << (unsigned)sender.tag); }
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = UIColor.blackColor;
+
+    CGFloat w = self.view.bounds.size.width;
+    CGFloat screenH = w * (240.0 / 256.0);
+    self.screenView = [[UIImageView alloc] initWithFrame:CGRectMake(0, 60, w, screenH)];
+    self.screenView.contentMode = UIViewContentModeScaleAspectFit;
+    self.screenView.layer.magnificationFilter = kCAFilterNearest;
+    [self.view addSubview:self.screenView];
+
+    CGFloat padY = 60 + screenH + 36;
+    [self makeBtn:@"◀" frame:CGRectMake(24, padY + 44, 52, 52) retroId:RETRO_DEVICE_ID_JOYPAD_LEFT];
+    [self makeBtn:@"▶" frame:CGRectMake(128, padY + 44, 52, 52) retroId:RETRO_DEVICE_ID_JOYPAD_RIGHT];
+    [self makeBtn:@"▲" frame:CGRectMake(76, padY, 52, 52) retroId:RETRO_DEVICE_ID_JOYPAD_UP];
+    [self makeBtn:@"▼" frame:CGRectMake(76, padY + 88, 52, 52) retroId:RETRO_DEVICE_ID_JOYPAD_DOWN];
+
+    [self makeBtn:@"B" frame:CGRectMake(w - 148, padY + 40, 58, 58) retroId:RETRO_DEVICE_ID_JOYPAD_B];
+    [self makeBtn:@"A" frame:CGRectMake(w - 82, padY + 12, 58, 58) retroId:RETRO_DEVICE_ID_JOYPAD_A];
+
+    [self makeBtn:@"SEL" frame:CGRectMake(w * 0.5 - 74, padY + 140, 64, 34) retroId:RETRO_DEVICE_ID_JOYPAD_SELECT];
+    [self makeBtn:@"START" frame:CGRectMake(w * 0.5 + 10, padY + 140, 64, 34) retroId:RETRO_DEVICE_ID_JOYPAD_START];
+
+    retro_set_environment(cb_environment);
+    retro_set_video_refresh(cb_video_refresh);
+    retro_set_audio_sample(cb_audio_sample);
+    retro_set_audio_sample_batch(cb_audio_sample_batch);
+    retro_set_input_poll(cb_input_poll);
+    retro_set_input_state(cb_input_state);
+    retro_init();
+
+    NSString *romPath = [[NSBundle mainBundle] pathForResource:@"game" ofType:@"nes"];
+    NSData *romData = romPath ? [NSData dataWithContentsOfFile:romPath] : nil;
+    if (romData.length > 0) {
+        struct retro_game_info info = {0};
+        info.path = romPath.UTF8String;
+        info.data = romData.bytes;
+        info.size = romData.length;
+        retro_load_game(&info);
+    }
+
+    self.displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick)];
+    self.displayLink.preferredFramesPerSecond = 60;
+    [self.displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+}
+
+- (void)tick {
+    retro_run();
+
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(
+        g_framebuf, 256, 240, 8, 256 * 4, cs,
+        kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little
+    );
+    if (ctx) {
+        CGImageRef cgImg = CGBitmapContextCreateImage(ctx);
+        if (cgImg) {
+            self.screenView.image = [UIImage imageWithCGImage:cgImg];
+            CGImageRelease(cgImg);
+        }
+        CGContextRelease(ctx);
+    }
+    CGColorSpaceRelease(cs);
+}
+
+@end
+
+@interface AppDelegate : UIResponder <UIApplicationDelegate>
+@property (nonatomic, strong) UIWindow *window;
+@end
+
+@implementation AppDelegate
+
+- (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
+    (void)application; (void)launchOptions;
+    self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+    self.window.rootViewController = [[EmulatorVC alloc] init];
+    [self.window makeKeyAndVisible];
+    return YES;
+}
+
+@end
+
+int main(int argc, char *argv[]) {
+    @autoreleasepool {
+        return UIApplicationMain(argc, argv, nil, NSStringFromClass([AppDelegate class]));
+    }
+}
