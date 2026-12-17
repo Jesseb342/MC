@@ -21,7 +21,7 @@ jobs:
           CXX_IOS="$(xcrun --sdk iphoneos --find clang++) -arch arm64 -isysroot $SDK_PATH -mios-version-min=15.0"
 
           make -C fceumm-src -f Makefile.libretro \
-            platform=ios-arm64 \
+            platform=ios \
             STATIC_LINKING=1 \
             CC="$CC_IOS" \
             CXX="$CXX_IOS" \
@@ -29,9 +29,13 @@ jobs:
 
           mkdir -p core-out
           LIBRETRO_H=$(find fceumm-src -name "libretro.h" | head -n 1)
-          echo "Found libretro.h at: $LIBRETRO_H"
           cp "$LIBRETRO_H" core-out/libretro.h
+
           find fceumm-src -name "*.a" -exec cp {} core-out/ \;
+          if ! ls core-out/*.a >/dev/null 2>&1; then
+            find fceumm-src -name "*.o" -print0 | xargs -0 ar rcs core-out/fceumm_libretro_ios.a
+          fi
+
           ls -lh core-out/
           file core-out/*.a
 
