@@ -28,7 +28,9 @@ jobs:
             -j$(sysctl -n hw.ncpu)
 
           mkdir -p core-out
-          cp fceumm-src/libretro.h core-out/libretro.h
+          LIBRETRO_H=$(find fceumm-src -name "libretro.h" | head -n 1)
+          echo "Found libretro.h at: $LIBRETRO_H"
+          cp "$LIBRETRO_H" core-out/libretro.h
           find fceumm-src -name "*.a" -exec cp {} core-out/ \;
           ls -lh core-out/
           file core-out/*.a
