@@ -68,22 +68,20 @@ jobs:
           COMMON_DIR=$(find fceumm-src -type d -name "libretro-common" | head -n 1)
           echo "libretro-common dir: $COMMON_DIR"
           if [ -n "$COMMON_DIR" ]; then
-            for src in \
-              "$COMMON_DIR/file/file_path.c" \
-              "$COMMON_DIR/streams/file_stream.c" \
-              "$COMMON_DIR/streams/file_stream_transforms.c" \
-              "$COMMON_DIR/string/stdstring.c" \
-              "$COMMON_DIR/compat/compat_strl.c" \
-              "$COMMON_DIR/encodings/encoding_utf.c" \
-              "$COMMON_DIR/time/rtime.c" \
-              "$COMMON_DIR/vfs/vfs_implementation.c"
-            do
-              if [ -f "$src" ]; then
-                obj="fceumm-build/common-objs/$(basename "${src%.c}.o")"
-                "$CLANG_IOS" -arch arm64 -isysroot "$SDK_PATH" -mios-version-min=15.0 \
-                  -DHAVE_FILESTREAM -DWANT_VFS \
-                  -I"$COMMON_DIR/include" \
-                  -c "$src" -o "$obj"
+            i=0
+            for sub in file streams vfs string compat encodings time; do
+              if [ -d "$COMMON_DIR/$sub" ]; then
+                while IFS= read -r -d '' src; do
+                  case "$src" in
+                    *_test.c) continue ;;
+                  esac
+                  obj="fceumm-build/common-objs/${i}_$(basename "${src%.c}.o")"
+                  i=$((i + 1))
+                  "$CLANG_IOS" -arch arm64 -isysroot "$SDK_PATH" -mios-version-min=15.0 \
+                    -DHAVE_FILESTREAM -DWANT_VFS \
+                    -I"$COMMON_DIR/include" \
+                    -c "$src" -o "$obj" 2>/dev/null || true
+                done < <(find "$COMMON_DIR/$sub" -name "*.c" -print0)
               fi
             done
             if ls fceumm-build/common-objs/*.o >/dev/null 2>&1; then
@@ -128,9 +126,9 @@ jobs:
           EOF
 
           SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
-          COMMON_LIB=""
+          COMMON_FLAGS=""
           if [ -f fceumm-build/libretro_common.a ]; then
-            COMMON_LIB="fceumm-build/libretro_common.a"
+            COMMON_FLAGS="-Wl,-force_load,fceumm-build/libretro_common.a"
           fi
 
           xcrun -sdk iphoneos clang \
@@ -141,7 +139,7 @@ jobs:
             -Iios-shell \
             ios-shell/main.m \
             fceumm-build/fceumm_libretro_ios.a \
-            $COMMON_LIB \
+            $COMMON_FLAGS \
             -framework UIKit \
             -framework Foundation \
             -framework CoreGraphics \
