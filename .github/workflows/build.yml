@@ -43,8 +43,10 @@ jobs:
         run: |
           git clone --depth 1 https://github.com/libretro/libretro-fceumm.git fceumm-src
           SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
-          CC_IOS="$(xcrun --sdk iphoneos --find clang) -arch arm64 -isysroot $SDK_PATH -mios-version-min=15.0"
-          CXX_IOS="$(xcrun --sdk iphoneos --find clang++) -arch arm64 -isysroot $SDK_PATH -mios-version-min=15.0"
+          CLANG_IOS=$(xcrun --sdk iphoneos --find clang)
+          CLANGXX_IOS=$(xcrun --sdk iphoneos --find clang++)
+          CC_IOS="$CLANG_IOS -arch arm64 -isysroot $SDK_PATH -mios-version-min=15.0"
+          CXX_IOS="$CLANGXX_IOS -arch arm64 -isysroot $SDK_PATH -mios-version-min=15.0"
 
           make -C fceumm-src -f Makefile.libretro \
             platform=ios \
@@ -53,7 +55,7 @@ jobs:
             CXX="$CXX_IOS" \
             -j$(sysctl -n hw.ncpu)
 
-          mkdir -p fceumm-build
+          mkdir -p fceumm-build/common-objs
           rm -f cores/fceumm_libretro_ios.a fceumm-build/fceumm_libretro_ios.a
 
           BUILT_A=$(find fceumm-src -name "*.a" | head -n 1)
@@ -62,6 +64,32 @@ jobs:
           else
             find fceumm-src -name "*.o" -print0 | xargs -0 ar rcs fceumm-build/fceumm_libretro_ios.a
           fi
+
+          COMMON_DIR=$(find fceumm-src -type d -name "libretro-common" | head -n 1)
+          echo "libretro-common dir: $COMMON_DIR"
+          if [ -n "$COMMON_DIR" ]; then
+            for src in \
+              "$COMMON_DIR/file/file_path.c" \
+              "$COMMON_DIR/streams/file_stream.c" \
+              "$COMMON_DIR/streams/file_stream_transforms.c" \
+              "$COMMON_DIR/string/stdstring.c" \
+              "$COMMON_DIR/compat/compat_strl.c" \
+              "$COMMON_DIR/encodings/encoding_utf.c" \
+              "$COMMON_DIR/vfs/vfs_implementation.c"
+            do
+              if [ -f "$src" ]; then
+                obj="fceumm-build/common-objs/$(basename "${src%.c}.o")"
+                "$CLANG_IOS" -arch arm64 -isysroot "$SDK_PATH" -mios-version-min=15.0 \
+                  -DHAVE_FILESTREAM -DWANT_VFS \
+                  -I"$COMMON_DIR/include" \
+                  -c "$src" -o "$obj"
+              fi
+            done
+            if ls fceumm-build/common-objs/*.o >/dev/null 2>&1; then
+              ar rcs fceumm-build/fceumm_libretro_ios.a fceumm-build/common-objs/*.o
+            fi
+          fi
+
           file fceumm-build/fceumm_libretro_ios.a
 
       - name: Build and package NES IPA
