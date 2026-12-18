@@ -53,14 +53,16 @@ jobs:
             CXX="$CXX_IOS" \
             -j$(sysctl -n hw.ncpu)
 
-          mkdir -p cores
+          mkdir -p fceumm-build
+          rm -f cores/fceumm_libretro_ios.a fceumm-build/fceumm_libretro_ios.a
+
           BUILT_A=$(find fceumm-src -name "*.a" | head -n 1)
           if [ -n "$BUILT_A" ]; then
-            cp "$BUILT_A" cores/fceumm_libretro_ios.a
+            cp "$BUILT_A" fceumm-build/fceumm_libretro_ios.a
           else
-            find fceumm-src -name "*.o" -print0 | xargs -0 ar rcs cores/fceumm_libretro_ios.a
+            find fceumm-src -name "*.o" -print0 | xargs -0 ar rcs fceumm-build/fceumm_libretro_ios.a
           fi
-          file cores/fceumm_libretro_ios.a
+          file fceumm-build/fceumm_libretro_ios.a
 
       - name: Build and package NES IPA
         run: |
@@ -103,7 +105,7 @@ jobs:
             -fobjc-arc \
             -Iios-shell \
             ios-shell/main.m \
-            cores/fceumm_libretro_ios.a \
+            fceumm-build/fceumm_libretro_ios.a \
             -framework UIKit \
             -framework Foundation \
             -framework CoreGraphics \
