@@ -21,12 +21,22 @@ static double g_audio_frac = 0.0;
 static double g_core_sample_rate = 44100.0;
 static double g_hw_sample_rate = 44100.0;
 static BOOL g_audio_primed = NO;
+static BOOL g_game_loaded = NO;
 static pthread_mutex_t g_audio_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void audio_reset_buffer(void) {
+    pthread_mutex_lock(&g_audio_lock);
+    g_audio_r = 0;
+    g_audio_w = 0;
+    g_audio_count = 0;
+    g_audio_frac = 0.0;
+    g_audio_primed = NO;
+    pthread_mutex_unlock(&g_audio_lock);
+}
 
 static void audio_push_stereo(int16_t left, int16_t right) {
     pthread_mutex_lock(&g_audio_lock);
     if (g_audio_count >= AUDIO_RING_FRAMES) {
-        // Drop oldest sample to keep latency bounded instead of freezing
         g_audio_r = (g_audio_r + 1) % AUDIO_RING_FRAMES;
         g_audio_count--;
     }
@@ -129,12 +139,97 @@ static bool cb_environment(unsigned cmd, void *data) {
 
 @interface EmulatorVC : UIViewController
 @property (nonatomic, strong) UIImageView *screenView;
+@property (nonatomic, strong) UILabel *statusLabel;
 @property (nonatomic, strong) CADisplayLink *displayLink;
 @property (nonatomic, strong) AVAudioEngine *audioEngine;
 @property (nonatomic, strong) AVAudioSourceNode *sourceNode;
 @end
 
 @implementation EmulatorVC
+
+- (NSString *)documentsDirectory {
+    NSArray<NSString *> *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+    return paths.firstObject ?: NSTemporaryDirectory();
+}
+
+- (NSArray<NSString *> *)availableROMPaths {
+    NSString *docsDir = [self documentsDirectory];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:docsDir error:nil];
+    NSMutableArray<NSString *> *roms = [NSMutableArray array];
+
+    for (NSString *name in entries) {
+        if ([[name.pathExtension lowercaseString] isEqualToString:@"nes"]) {
+            [roms addObject:[docsDir stringByAppendingPathComponent:name]];
+        }
+    }
+
+    [roms sortUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+        return [a.lastPathComponent localizedCaseInsensitiveCompare:b.lastPathComponent];
+    }];
+    return roms;
+}
+
+- (BOOL)loadROMAtPath:(NSString *)romPath {
+    NSData *romData = romPath ? [NSData dataWithContentsOfFile:romPath] : nil;
+    if (romData.length == 0) return NO;
+
+    if (g_game_loaded) {
+        retro_unload_game();
+        g_game_loaded = NO;
+    }
+    audio_reset_buffer();
+    memset(g_framebuf, 0, sizeof(g_framebuf));
+
+    struct retro_game_info info = {0};
+    info.path = romPath.UTF8String;
+    info.data = romData.bytes;
+    info.size = romData.length;
+
+    if (!retro_load_game(&info)) {
+        self.statusLabel.text = [NSString stringWithFormat:@"Failed: %@", romPath.lastPathComponent];
+        return NO;
+    }
+
+    g_game_loaded = YES;
+    struct retro_system_av_info av_info = {0};
+    retro_get_system_av_info(&av_info);
+    if (av_info.timing.sample_rate > 8000.0) {
+        g_core_sample_rate = av_info.timing.sample_rate;
+    }
+
+    self.statusLabel.text = romPath.lastPathComponent;
+    return YES;
+}
+
+- (void)presentROMPicker {
+    NSArray<NSString *> *roms = [self availableROMPaths];
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"Select NES ROM"
+                                                                  message:@"Drop .nes files into the app's Documents folder via Files."
+                                                           preferredStyle:UIAlertControllerStyleActionSheet];
+
+    if (roms.count == 0) {
+        [sheet addAction:[UIAlertAction actionWithTitle:@"No .nes files found in Documents"
+                                                  style:UIAlertActionStyleCancel
+                                                handler:nil]];
+    } else {
+        for (NSString *path in roms) {
+            [sheet addAction:[UIAlertAction actionWithTitle:path.lastPathComponent
+                                                      style:UIAlertActionStyleDefault
+                                                    handler:^(__unused UIAlertAction *action) {
+                [self loadROMAtPath:path];
+            }]];
+        }
+        [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    }
+
+    if (sheet.popoverPresentationController) {
+        sheet.popoverPresentationController.sourceView = self.view;
+        sheet.popoverPresentationController.sourceRect = CGRectMake(self.view.bounds.size.width - 96, 52, 80, 32);
+    }
+
+    [self presentViewController:sheet animated:YES completion:nil];
+}
 
 - (void)setupAudio {
     NSError *err = nil;
@@ -174,7 +269,6 @@ static bool cb_environment(unsigned cmd, void *data) {
             ? (g_core_sample_rate / g_hw_sample_rate)
             : 1.0;
 
-        // Gentle drift compensation to stay centered near AUDIO_PREFILL_FRAMES
         if (g_audio_count > AUDIO_PREFILL_FRAMES * 2) step *= 1.015;
         else if (g_audio_count < AUDIO_PREFILL_FRAMES / 2) step *= 0.985;
 
@@ -243,13 +337,31 @@ static bool cb_environment(unsigned cmd, void *data) {
     self.view.backgroundColor = UIColor.blackColor;
 
     CGFloat w = self.view.bounds.size.width;
+
+    self.statusLabel = [[UILabel alloc] initWithFrame:CGRectMake(16, 48, w - 116, 28)];
+    self.statusLabel.textColor = [UIColor lightGrayColor];
+    self.statusLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    self.statusLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    self.statusLabel.text = @"Drop .nes files into Documents";
+    [self.view addSubview:self.statusLabel];
+
+    UIButton *romBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    romBtn.frame = CGRectMake(w - 92, 46, 76, 32);
+    [romBtn setTitle:@"ROM" forState:UIControlStateNormal];
+    [romBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    romBtn.backgroundColor = [[UIColor systemBlueColor] colorWithAlphaComponent:0.85];
+    romBtn.layer.cornerRadius = 8.0;
+    [romBtn addTarget:self action:@selector(presentROMPicker) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:romBtn];
+
+    CGFloat screenTop = 86;
     CGFloat screenH = w * (240.0 / 256.0);
-    self.screenView = [[UIImageView alloc] initWithFrame:CGRectMake(0, 60, w, screenH)];
+    self.screenView = [[UIImageView alloc] initWithFrame:CGRectMake(0, screenTop, w, screenH)];
     self.screenView.contentMode = UIViewContentModeScaleAspectFit;
     self.screenView.layer.magnificationFilter = kCAFilterNearest;
     [self.view addSubview:self.screenView];
 
-    CGFloat padY = 60 + screenH + 36;
+    CGFloat padY = screenTop + screenH + 32;
     [self makeBtn:@"◀" frame:CGRectMake(24, padY + 44, 52, 52) retroId:RETRO_DEVICE_ID_JOYPAD_LEFT];
     [self makeBtn:@"▶" frame:CGRectMake(128, padY + 44, 52, 52) retroId:RETRO_DEVICE_ID_JOYPAD_RIGHT];
     [self makeBtn:@"▲" frame:CGRectMake(76, padY, 52, 52) retroId:RETRO_DEVICE_ID_JOYPAD_UP];
@@ -269,20 +381,13 @@ static bool cb_environment(unsigned cmd, void *data) {
     retro_set_input_state(cb_input_state);
     retro_init();
 
-    NSString *romPath = [[NSBundle mainBundle] pathForResource:@"game" ofType:@"nes"];
-    NSData *romData = romPath ? [NSData dataWithContentsOfFile:romPath] : nil;
-    if (romData.length > 0) {
-        struct retro_game_info info = {0};
-        info.path = romPath.UTF8String;
-        info.data = romData.bytes;
-        info.size = romData.length;
-        if (retro_load_game(&info)) {
-            struct retro_system_av_info av_info = {0};
-            retro_get_system_av_info(&av_info);
-            if (av_info.timing.sample_rate > 8000.0) {
-                g_core_sample_rate = av_info.timing.sample_rate;
-            }
-        }
+    NSArray<NSString *> *roms = [self availableROMPaths];
+    NSString *initialROM = roms.firstObject;
+    if (!initialROM) {
+        initialROM = [[NSBundle mainBundle] pathForResource:@"game" ofType:@"nes"];
+    }
+    if (initialROM) {
+        [self loadROMAtPath:initialROM];
     }
 
     [self setupAudio];
@@ -293,6 +398,7 @@ static bool cb_environment(unsigned cmd, void *data) {
 }
 
 - (void)tick {
+    if (!g_game_loaded) return;
     retro_run();
 
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
