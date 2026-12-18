@@ -1,6 +1,8 @@
 #import <UIKit/UIKit.h>
 #import <GameController/GameController.h>
 #import <QuartzCore/CADisplayLink.h>
+#import <AVFoundation/AVFoundation.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include "libretro.h"
@@ -8,6 +10,24 @@
 static uint32_t g_framebuf[256 * 240];
 static enum retro_pixel_format g_pixfmt = RETRO_PIXEL_FORMAT_XRGB8888;
 static uint32_t g_touch_mask = 0;
+
+#define AUDIO_RING_FRAMES 16384
+static int16_t g_audio_ring[AUDIO_RING_FRAMES * 2];
+static size_t g_audio_r = 0;
+static size_t g_audio_w = 0;
+static size_t g_audio_count = 0;
+static pthread_mutex_t g_audio_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void audio_push_stereo(int16_t left, int16_t right) {
+    pthread_mutex_lock(&g_audio_lock);
+    if (g_audio_count < AUDIO_RING_FRAMES) {
+        g_audio_ring[g_audio_w * 2] = left;
+        g_audio_ring[g_audio_w * 2 + 1] = right;
+        g_audio_w = (g_audio_w + 1) % AUDIO_RING_FRAMES;
+        g_audio_count++;
+    }
+    pthread_mutex_unlock(&g_audio_lock);
+}
 
 static void cb_video_refresh(const void *data, unsigned width, unsigned height, size_t pitch) {
     if (!data || width == 0 || height == 0) return;
@@ -37,8 +57,26 @@ static void cb_video_refresh(const void *data, unsigned width, unsigned height, 
     }
 }
 
-static void cb_audio_sample(int16_t left, int16_t right) { (void)left; (void)right; }
-static size_t cb_audio_sample_batch(const int16_t *data, size_t frames) { (void)data; return frames; }
+static void cb_audio_sample(int16_t left, int16_t right) {
+    audio_push_stereo(left, right);
+}
+
+static size_t cb_audio_sample_batch(const int16_t *data, size_t frames) {
+    if (!data || frames == 0) return 0;
+    pthread_mutex_lock(&g_audio_lock);
+    size_t pushed = 0;
+    for (size_t i = 0; i < frames; i++) {
+        if (g_audio_count >= AUDIO_RING_FRAMES) break;
+        g_audio_ring[g_audio_w * 2] = data[i * 2];
+        g_audio_ring[g_audio_w * 2 + 1] = data[i * 2 + 1];
+        g_audio_w = (g_audio_w + 1) % AUDIO_RING_FRAMES;
+        g_audio_count++;
+        pushed++;
+    }
+    pthread_mutex_unlock(&g_audio_lock);
+    return pushed;
+}
+
 static void cb_input_poll(void) {}
 
 static int16_t cb_input_state(unsigned port, unsigned device, unsigned index, unsigned id) {
@@ -89,9 +127,56 @@ static bool cb_environment(unsigned cmd, void *data) {
 @interface EmulatorVC : UIViewController
 @property (nonatomic, strong) UIImageView *screenView;
 @property (nonatomic, strong) CADisplayLink *displayLink;
+@property (nonatomic, strong) AVAudioEngine *audioEngine;
+@property (nonatomic, strong) AVAudioSourceNode *sourceNode;
 @end
 
 @implementation EmulatorVC
+
+- (void)setupAudio {
+    NSError *err = nil;
+    AVAudioSession *session = [AVAudioSession sharedInstance];
+    [session setCategory:AVAudioSessionCategoryPlayback error:&err];
+    [session setPreferredSampleRate:44100.0 error:&err];
+    [session setActive:YES error:&err];
+
+    self.audioEngine = [[AVAudioEngine alloc] init];
+    AVAudioFormat *format = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:44100.0 channels:2];
+
+    self.sourceNode = [[AVAudioSourceNode alloc] initWithFormat:format renderBlock:^OSStatus(BOOL *isSilence, const AudioTimeStamp *timestamp, AVAudioFrameCount frameCount, AudioBufferList *outputData) {
+        (void)timestamp;
+        float *leftOut = (float *)outputData->mBuffers[0].mData;
+        float *rightOut = (outputData->mNumberBuffers > 1) ? (float *)outputData->mBuffers[1].mData : leftOut;
+
+        pthread_mutex_lock(&g_audio_lock);
+        for (AVAudioFrameCount i = 0; i < frameCount; i++) {
+            int16_t l = 0;
+            int16_t r = 0;
+            if (g_audio_count > 0) {
+                l = g_audio_ring[g_audio_r * 2];
+                r = g_audio_ring[g_audio_r * 2 + 1];
+                g_audio_r = (g_audio_r + 1) % AUDIO_RING_FRAMES;
+                g_audio_count--;
+            }
+            float lf = (float)l / 32768.0f;
+            float rf = (float)r / 32768.0f;
+            if (outputData->mNumberBuffers == 1) {
+                leftOut[i * 2] = lf;
+                leftOut[i * 2 + 1] = rf;
+            } else {
+                leftOut[i] = lf;
+                rightOut[i] = rf;
+            }
+        }
+        pthread_mutex_unlock(&g_audio_lock);
+        if (isSilence) *isSilence = NO;
+        return noErr;
+    }];
+
+    [self.audioEngine attachNode:self.sourceNode];
+    [self.audioEngine connect:self.sourceNode to:self.audioEngine.mainMixerNode format:format];
+    [self.audioEngine startAndReturnError:&err];
+}
 
 - (UIButton *)makeBtn:(NSString *)title frame:(CGRect)rect retroId:(unsigned)retroId {
     UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -132,6 +217,8 @@ static bool cb_environment(unsigned cmd, void *data) {
 
     [self makeBtn:@"SEL" frame:CGRectMake(w * 0.5 - 74, padY + 140, 64, 34) retroId:RETRO_DEVICE_ID_JOYPAD_SELECT];
     [self makeBtn:@"START" frame:CGRectMake(w * 0.5 + 10, padY + 140, 64, 34) retroId:RETRO_DEVICE_ID_JOYPAD_START];
+
+    [self setupAudio];
 
     retro_set_environment(cb_environment);
     retro_set_video_refresh(cb_video_refresh);
