@@ -145,6 +145,7 @@ jobs:
             -framework CoreGraphics \
             -framework QuartzCore \
             -framework GameController \
+            -framework AVFoundation \
             -o "$APP_DIR/app"
 
           zip -r "${{ inputs.app_name }}.ipa" Payload
