@@ -11,20 +11,31 @@ static uint32_t g_framebuf[256 * 240];
 static enum retro_pixel_format g_pixfmt = RETRO_PIXEL_FORMAT_XRGB8888;
 static uint32_t g_touch_mask = 0;
 
-#define AUDIO_RING_FRAMES 16384
+#define AUDIO_RING_FRAMES 32768
+#define AUDIO_PREFILL_FRAMES 2048
 static int16_t g_audio_ring[AUDIO_RING_FRAMES * 2];
 static size_t g_audio_r = 0;
 static size_t g_audio_w = 0;
 static size_t g_audio_count = 0;
+static double g_audio_frac = 0.0;
+static double g_core_sample_rate = 44100.0;
+static double g_hw_sample_rate = 44100.0;
+static BOOL g_audio_primed = NO;
 static pthread_mutex_t g_audio_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void audio_push_stereo(int16_t left, int16_t right) {
     pthread_mutex_lock(&g_audio_lock);
-    if (g_audio_count < AUDIO_RING_FRAMES) {
-        g_audio_ring[g_audio_w * 2] = left;
-        g_audio_ring[g_audio_w * 2 + 1] = right;
-        g_audio_w = (g_audio_w + 1) % AUDIO_RING_FRAMES;
-        g_audio_count++;
+    if (g_audio_count >= AUDIO_RING_FRAMES) {
+        // Drop oldest sample to keep latency bounded instead of freezing
+        g_audio_r = (g_audio_r + 1) % AUDIO_RING_FRAMES;
+        g_audio_count--;
+    }
+    g_audio_ring[g_audio_w * 2] = left;
+    g_audio_ring[g_audio_w * 2 + 1] = right;
+    g_audio_w = (g_audio_w + 1) % AUDIO_RING_FRAMES;
+    g_audio_count++;
+    if (g_audio_count >= AUDIO_PREFILL_FRAMES) {
+        g_audio_primed = YES;
     }
     pthread_mutex_unlock(&g_audio_lock);
 }
@@ -63,18 +74,10 @@ static void cb_audio_sample(int16_t left, int16_t right) {
 
 static size_t cb_audio_sample_batch(const int16_t *data, size_t frames) {
     if (!data || frames == 0) return 0;
-    pthread_mutex_lock(&g_audio_lock);
-    size_t pushed = 0;
     for (size_t i = 0; i < frames; i++) {
-        if (g_audio_count >= AUDIO_RING_FRAMES) break;
-        g_audio_ring[g_audio_w * 2] = data[i * 2];
-        g_audio_ring[g_audio_w * 2 + 1] = data[i * 2 + 1];
-        g_audio_w = (g_audio_w + 1) % AUDIO_RING_FRAMES;
-        g_audio_count++;
-        pushed++;
+        audio_push_stereo(data[i * 2], data[i * 2 + 1]);
     }
-    pthread_mutex_unlock(&g_audio_lock);
-    return pushed;
+    return frames;
 }
 
 static void cb_input_poll(void) {}
@@ -137,29 +140,68 @@ static bool cb_environment(unsigned cmd, void *data) {
     NSError *err = nil;
     AVAudioSession *session = [AVAudioSession sharedInstance];
     [session setCategory:AVAudioSessionCategoryPlayback error:&err];
-    [session setPreferredSampleRate:44100.0 error:&err];
+    [session setPreferredSampleRate:48000.0 error:&err];
+    [session setPreferredIOBufferDuration:0.015 error:&err];
     [session setActive:YES error:&err];
 
     self.audioEngine = [[AVAudioEngine alloc] init];
-    AVAudioFormat *format = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:44100.0 channels:2];
+    double outRate = [self.audioEngine.mainMixerNode outputFormatForBus:0].sampleRate;
+    if (outRate < 8000.0) outRate = session.sampleRate > 0 ? session.sampleRate : 48000.0;
+    g_hw_sample_rate = outRate;
+
+    AVAudioFormat *format = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:g_hw_sample_rate channels:2];
 
     self.sourceNode = [[AVAudioSourceNode alloc] initWithFormat:format renderBlock:^OSStatus(BOOL *isSilence, const AudioTimeStamp *timestamp, AVAudioFrameCount frameCount, AudioBufferList *outputData) {
         (void)timestamp;
         float *leftOut = (float *)outputData->mBuffers[0].mData;
         float *rightOut = (outputData->mNumberBuffers > 1) ? (float *)outputData->mBuffers[1].mData : leftOut;
 
-        pthread_mutex_lock(&g_audio_lock);
-        for (AVAudioFrameCount i = 0; i < frameCount; i++) {
-            int16_t l = 0;
-            int16_t r = 0;
-            if (g_audio_count > 0) {
-                l = g_audio_ring[g_audio_r * 2];
-                r = g_audio_ring[g_audio_r * 2 + 1];
-                g_audio_r = (g_audio_r + 1) % AUDIO_RING_FRAMES;
-                g_audio_count--;
+        if (pthread_mutex_trylock(&g_audio_lock) != 0) {
+            for (AVAudioFrameCount i = 0; i < frameCount; i++) {
+                if (outputData->mNumberBuffers == 1) {
+                    leftOut[i * 2] = 0.0f;
+                    leftOut[i * 2 + 1] = 0.0f;
+                } else {
+                    leftOut[i] = 0.0f;
+                    rightOut[i] = 0.0f;
+                }
             }
-            float lf = (float)l / 32768.0f;
-            float rf = (float)r / 32768.0f;
+            if (isSilence) *isSilence = YES;
+            return noErr;
+        }
+
+        double step = (g_core_sample_rate > 0.0 && g_hw_sample_rate > 0.0)
+            ? (g_core_sample_rate / g_hw_sample_rate)
+            : 1.0;
+
+        // Gentle drift compensation to stay centered near AUDIO_PREFILL_FRAMES
+        if (g_audio_count > AUDIO_PREFILL_FRAMES * 2) step *= 1.015;
+        else if (g_audio_count < AUDIO_PREFILL_FRAMES / 2) step *= 0.985;
+
+        for (AVAudioFrameCount i = 0; i < frameCount; i++) {
+            float lf = 0.0f;
+            float rf = 0.0f;
+            if (g_audio_primed && g_audio_count >= 2) {
+                size_t idx0 = g_audio_r;
+                size_t idx1 = (g_audio_r + 1) % AUDIO_RING_FRAMES;
+                float l0 = (float)g_audio_ring[idx0 * 2] / 32768.0f;
+                float r0 = (float)g_audio_ring[idx0 * 2 + 1] / 32768.0f;
+                float l1 = (float)g_audio_ring[idx1 * 2] / 32768.0f;
+                float r1 = (float)g_audio_ring[idx1 * 2 + 1] / 32768.0f;
+                float frac = (float)g_audio_frac;
+                lf = l0 + (l1 - l0) * frac;
+                rf = r0 + (r1 - r0) * frac;
+
+                g_audio_frac += step;
+                while (g_audio_frac >= 1.0 && g_audio_count > 1) {
+                    g_audio_frac -= 1.0;
+                    g_audio_r = (g_audio_r + 1) % AUDIO_RING_FRAMES;
+                    g_audio_count--;
+                }
+            } else if (g_audio_count == 0) {
+                g_audio_primed = NO;
+            }
+
             if (outputData->mNumberBuffers == 1) {
                 leftOut[i * 2] = lf;
                 leftOut[i * 2 + 1] = rf;
@@ -168,6 +210,7 @@ static bool cb_environment(unsigned cmd, void *data) {
                 rightOut[i] = rf;
             }
         }
+
         pthread_mutex_unlock(&g_audio_lock);
         if (isSilence) *isSilence = NO;
         return noErr;
@@ -218,8 +261,6 @@ static bool cb_environment(unsigned cmd, void *data) {
     [self makeBtn:@"SEL" frame:CGRectMake(w * 0.5 - 74, padY + 140, 64, 34) retroId:RETRO_DEVICE_ID_JOYPAD_SELECT];
     [self makeBtn:@"START" frame:CGRectMake(w * 0.5 + 10, padY + 140, 64, 34) retroId:RETRO_DEVICE_ID_JOYPAD_START];
 
-    [self setupAudio];
-
     retro_set_environment(cb_environment);
     retro_set_video_refresh(cb_video_refresh);
     retro_set_audio_sample(cb_audio_sample);
@@ -235,8 +276,16 @@ static bool cb_environment(unsigned cmd, void *data) {
         info.path = romPath.UTF8String;
         info.data = romData.bytes;
         info.size = romData.length;
-        retro_load_game(&info);
+        if (retro_load_game(&info)) {
+            struct retro_system_av_info av_info = {0};
+            retro_get_system_av_info(&av_info);
+            if (av_info.timing.sample_rate > 8000.0) {
+                g_core_sample_rate = av_info.timing.sample_rate;
+            }
+        }
     }
+
+    [self setupAudio];
 
     self.displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick)];
     self.displayLink.preferredFramesPerSecond = 60;
